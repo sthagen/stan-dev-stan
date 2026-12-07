@@ -1,6 +1,8 @@
 #include <gtest/gtest.h>
 #include <stan/optimization/bfgs_linesearch.hpp>
 #include <stan/math/prim.hpp>
+#include <cmath>
+#include <stdexcept>
 
 TEST(OptimizationBfgsLinesearch, CubicInterp) {
   using stan::optimization::CubicInterp;
@@ -191,4 +193,123 @@ TEST(OptimizationBfgsLinesearch, wolfeLineSearch) {
   EXPECT_EQ(f1, func1(x1));
   EXPECT_LE(f1, f0 + c1 * alpha * p.dot(gradx0));
   EXPECT_LE(std::fabs(p.dot(gradx1)), c2 * std::fabs(p.dot(gradx0)));
+}
+
+TEST(OptimizationBfgsLinesearch, wolfeLineSearch_armijo_after_expansion) {
+  // A cubic Hermite interpolant of phi(0) = 0, phi(1) = -2e-4,
+  // phi(10) = -3e-4 with slopes -1, -0.95, -0.5. The step 1 meets sufficient
+  // decrease but not the curvature condition, so it is expanded to 10, which
+  // meets the curvature condition but not sufficient decrease for alpha = 10
+  // (-3e-4 > 1e-4 * 10 * -1). It used to be accepted because sufficient
+  // decrease was tested for the first trial step.
+  using stan::optimization::WolfeLineSearch;
+  const double c1 = 1e-4, c2 = 0.9;
+  const double xs[] = {0, 1, 10}, fs[] = {0, -2e-4, -3e-4},
+               gs[] = {-1, -0.95, -0.5};
+  auto func = [&](const Eigen::VectorXd &x, double &f, Eigen::VectorXd &g) {
+    const int k = x[0] > xs[1];
+    const double h = xs[k + 1] - xs[k], t = (x[0] - xs[k]) / h;
+    f = (2 * t * t * t - 3 * t * t + 1) * fs[k]
+        + (t * t * t - 2 * t * t + t) * h * gs[k]
+        + (-2 * t * t * t + 3 * t * t) * fs[k + 1]
+        + (t * t * t - t * t) * h * gs[k + 1];
+    g.resize(1);
+    g[0] = (6 * t * t - 6 * t) * (fs[k] - fs[k + 1]) / h
+           + (3 * t * t - 4 * t + 1) * gs[k] + (3 * t * t - 2 * t) * gs[k + 1];
+    return 0;
+  };
+  Eigen::VectorXd x0(1), x1, p(1), gradx0, gradx1;
+  double f0, f1;
+  x0 << 0.0;
+  func(x0, f0, gradx0);
+  p << 1.0;
+  double alpha = 1.0;
+  int ret = WolfeLineSearch(func, alpha, x1, f1, gradx1, p, x0, f0, gradx0, c1,
+                            c2, 1e-16, 20.0, 10.0);
+  EXPECT_EQ(0, ret);
+  EXPECT_LE(f1, f0 + c1 * alpha * p.dot(gradx0));
+  EXPECT_LE(std::fabs(p.dot(gradx1)), c2 * std::fabs(p.dot(gradx0)));
+}
+
+// A 1-D test function for #3229: slope -1 below jump_at, value and slope
+// 1e300 from jump_at on, and failed evaluations for fail_lo <= x < fail_hi.
+// A line search towards jump_at can bracket the jump, but no point meets
+// the Wolfe conditions. The evaluation count is limited, so that an endless
+// loop makes a test fail instead of hang.
+class linesearch_jumpfunc {
+ public:
+  linesearch_jumpfunc(double jump_at, double fail_lo, double fail_hi)
+      : jump_at_(jump_at), fail_lo_(fail_lo), fail_hi_(fail_hi) {}
+  int operator()(const Eigen::Matrix<double, Eigen::Dynamic, 1> &x, double &f,
+                 Eigen::Matrix<double, Eigen::Dynamic, 1> &g) {
+    if (++n_evals_ > 100000)
+      throw std::runtime_error("line search does not terminate");
+    g.resize(x.size());
+    if (x[0] >= fail_lo_ && x[0] < fail_hi_)
+      return 1;
+    f = x[0] < jump_at_ ? -x[0] : 1e300;
+    g[0] = x[0] < jump_at_ ? -1.0 : 1e300;
+    return 0;
+  }
+  int n_evals_ = 0;
+
+ private:
+  double jump_at_, fail_lo_, fail_hi_;
+};
+
+TEST(OptimizationBfgsLinesearch, wolfeLineSearch_jump_terminates) {
+  // the zoom bisects towards the jump at 10 until alo and ahi are adjacent
+  // doubles; it then looped forever (#3229)
+  using stan::optimization::WolfeLineSearch;
+  linesearch_jumpfunc func(10.0, 0.0, 0.0);
+  Eigen::Matrix<double, -1, 1> x0(1), x1, p(1), gradx0, gradx1;
+  double f0, f1;
+  x0 << 0.0;
+  func(x0, f0, gradx0);
+  p << 1.0;
+  double alpha = 1.0;
+  int ret = 0;
+  EXPECT_NO_THROW(ret = WolfeLineSearch(func, alpha, x1, f1, gradx1, p, x0, f0,
+                                        gradx0, 1e-4, 0.9, 1e-16, 20.0, 10.0));
+  EXPECT_EQ(1, ret);
+  EXPECT_LT(func.n_evals_, 1000);
+}
+
+TEST(OptimizationBfgsLinesearch, WolfLSZoom_adjacent_bracket) {
+  // alo and ahi are adjacent doubles and every trial step rounds to ahi;
+  // this looped forever (#3229)
+  using stan::optimization::WolfLSZoom;
+  linesearch_jumpfunc func(10.0, 0.0, 0.0);
+  Eigen::Matrix<double, -1, 1> x0(1), x1, p(1), gradx1;
+  x0 << 0.0;
+  p << 1.0;
+  const double f0 = 0.0, dfp = -1.0;
+  const double alo = std::nextafter(10.0, 0.0), ahi = 10.0;
+  double alpha = ahi, f1 = 0.0;
+  int ret = 0;
+  EXPECT_NO_THROW(ret = WolfLSZoom(alpha, x1, f1, gradx1, func, x0, f0, dfp,
+                                   1e-4 * dfp, 0.9 * dfp, p, alo, -alo, -1.0,
+                                   ahi, 1e300, 1e300, 1e-16));
+  EXPECT_EQ(1, ret);
+  EXPECT_LT(func.n_evals_, 1000);
+}
+
+TEST(OptimizationBfgsLinesearch, WolfLSZoom_failing_evaluations) {
+  // evaluations fail for 10 <= x < 12: the trial steps are halved towards
+  // alo = 10 - 1 ulp, reach 10 and then stay there; this looped forever
+  // (#3229)
+  using stan::optimization::WolfLSZoom;
+  linesearch_jumpfunc func(10.0, 10.0, 12.0);
+  Eigen::Matrix<double, -1, 1> x0(1), x1, p(1), gradx1;
+  x0 << 0.0;
+  p << 1.0;
+  const double f0 = 0.0, dfp = -1.0;
+  const double alo = std::nextafter(10.0, 0.0), ahi = 13.0;
+  double alpha = ahi, f1 = 0.0;
+  int ret = 0;
+  EXPECT_NO_THROW(ret = WolfLSZoom(alpha, x1, f1, gradx1, func, x0, f0, dfp,
+                                   1e-4 * dfp, 0.9 * dfp, p, alo, -alo, -1.0,
+                                   ahi, 1e300, 1e300, 1e-16));
+  EXPECT_EQ(1, ret);
+  EXPECT_LT(func.n_evals_, 1000);
 }

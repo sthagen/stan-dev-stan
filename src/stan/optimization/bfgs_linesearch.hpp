@@ -122,7 +122,7 @@ int WolfLSZoom(Scalar &alpha, XType &newX, Scalar &newF, XType &newDF,
   while (1) {
     itNum++;
 
-    if (std::fabs(alo - ahi) < min_range)
+    if (std::fabs(alo - ahi) < min_range || std::nextafter(alo, ahi) == ahi)
       return 1;
 
     if (itNum % 5 == 0) {
@@ -143,8 +143,10 @@ int WolfLSZoom(Scalar &alpha, XType &newX, Scalar &newF, XType &newDF,
 
     newX = x + alpha * p;
     while (func(newX, newF, newDF)) {
+      const Scalar alpha_prev = alpha;
       alpha = 0.5 * (alpha + std::min(alo, ahi));
-      if (std::fabs(std::min(alo, ahi) - alpha) < min_range)
+      if (std::fabs(std::min(alo, ahi) - alpha) < min_range
+          || alpha == alpha_prev)
         return 1;
       newX = x + alpha * p;
     }
@@ -266,7 +268,7 @@ int WolfeLineSearch(FunctorType &func, Scalar &alpha, XType &x1,
     lsRestarts = 0;
 
     newDFp = gradx1.dot(p);
-    if ((func_val > f0 + alpha * c1dfp) || (func_val >= prevF && nits > 0)) {
+    if ((func_val > f0 + alpha1 * c1dfp) || (func_val >= prevF && nits > 0)) {
       retCode = WolfLSZoom(alpha, x1, func_val, gradx1, func, x0, f0, dfp,
                            c1dfp, c2dfp, p, alpha0, prevF, prevDFp, alpha1,
                            func_val, newDFp, 1e-16);
